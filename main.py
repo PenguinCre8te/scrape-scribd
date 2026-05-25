@@ -47,22 +47,6 @@ def sanitize_filename(name):
     name = name.strip().replace(" ", "_")
     return name if name else "compiled_document"
 
-def remove_alternating_blank_pages(pdf_path):
-    """Reads the generated PDF and extracts only the odd-numbered content pages (0-indexed: 0, 2, 4...)."""
-    print("[*] Post-processing: Extracting valid pages and discarding blank breaks...")
-    try:
-        reader = PdfReader(pdf_path)
-        writer = PdfWriter()
-        
-        for i in range(0, len(reader.pages), 2):
-            writer.add_page(reader.pages[i])
-            
-        with open(pdf_path, "wb") as f:
-            writer.write(f)
-            
-    except Exception as e:
-        print(f"[-] Post-processing error: {e}", file=sys.stderr)
-
 async def scrape_all_pages_to_pdf(doc_id, output_filename):
     url = f"https://www.scribd.com/embeds/{doc_id}/content"
     
@@ -203,7 +187,6 @@ async def scrape_all_pages_to_pdf(doc_id, output_filename):
         )
         await browser.close()
         
-        remove_alternating_blank_pages(output_filename)
         print(f"[+] Process finished successfully! Output saved to: {output_filename}")
 
 def main():
