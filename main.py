@@ -189,7 +189,7 @@ async def scrape_all_pages_to_pdf(doc_id, output_filename):
                 pass
                 
             # --- PATCH: Increased explicit wait buffer from 10ms to 750ms to allow text painting ---
-            await page.wait_for_timeout(750)
+            await page.wait_for_timeout(50)
             
             temp_filename = f"temp_page_{p_num}.pdf"
             await page.pdf(
