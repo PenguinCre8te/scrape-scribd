@@ -17,7 +17,6 @@ def get_filename_from_redirect(doc_id):
     target_url = f"https://www.scribd.com/document/{doc_id}"
     print(f"[*] Checking Scribd redirect metadata for ID {doc_id}...")
     try:
-        # Using a browser-like User-Agent string to ensure standard routing behavior
         req = Request(
             target_url, 
             headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
@@ -25,13 +24,10 @@ def get_filename_from_redirect(doc_id):
         with urlopen(req, timeout=7) as response:
             final_url = response.geturl()
             
-        # URL structure: https://www.scribd.com/document/123456789/Title-Slug-Here
         match = re.search(r"/document/\d+/(.+)$", final_url)
         if match:
             slug = match.group(1)
-            # Clean up URL encoding artifacts and replace dashes with underscores
             clean_name = slug.replace("-", "_")
-            # Unquote in case there are escaped characters in the URL
             from urllib.parse import unquote
             clean_name = unquote(clean_name)
             return f"{clean_name}.pdf"
@@ -63,11 +59,61 @@ async def scrape_all_pages_to_pdf(doc_id, output_filename):
             await browser.close()
             return
         
-        all_pages_html = ""
+        # Collect global styles upfront
+        content = await page.content()
+        soup = BeautifulSoup(content, 'html.parser')
+        head_elements = soup.find_all(['style', 'link'])
+        
+        styles_html = ""
+        for elem in head_elements:
+            if elem.name == 'style':
+                styles_html += str(elem)
+            elif elem.name == 'link' and 'stylesheet' in elem.get('rel', []):
+                href = elem.get('href')
+                if href and not href.startswith(('http://', 'https://')):
+                    base_url = "/".join(url.split("/")[:3])
+                    href = f"{base_url}/{href.lstrip('/')}"
+                styles_html += f'<link rel="stylesheet" href="{href}">'
+
+        base_style = f"""
+        <style>
+            html, body {{ 
+                margin: 0 !important; 
+                padding: 0 !important; 
+                background: #fff !important;
+                -webkit-print-color-adjust: exact !important;
+            }}
+            .outer_page {{
+                position: relative !important;
+                margin: 0 auto !important;
+            }}
+            .watermark-overlay {{
+                position: absolute !important;
+                top: 0; left: 0; right: 0; bottom: 0;
+                background: rgba(255, 0, 0, 0.12) !important;
+                color: rgba(200, 0, 0, 0.6) !important;
+                font-size: 52px !important;
+                font-weight: bold !important;
+                font-family: sans-serif !important;
+                display: flex !important;
+                align-items: center !important;
+                justify-content: center !important;
+                text-transform: uppercase !important;
+                letter-spacing: 2px !important;
+                z-index: 99999 !important;
+                pointer-events: none !important;
+                border: 5px dashed rgba(200, 0, 0, 0.4) !important;
+                box-sizing: border-box !important;
+            }}
+        </style>
+        """
+
+        extracted_html_pages = []
         page_number = 1
         consecutive_missing = 0
         
-        print("[*] Beginning sequential structural extraction...")
+        # --- PHASE 1: Scrape all structures from the original document DOM ---
+        print("[*] Reading document pages structural data...")
         while True:
             target_id = f"outer_page_{page_number}"
             locator = page.locator(f"#{target_id}")
@@ -86,10 +132,7 @@ async def scrape_all_pages_to_pdf(doc_id, output_filename):
                 
                 page_html = await locator.evaluate("el => el.outerHTML")
                 
-                if is_ready:
-                    print(f"[+] Page {page_number} rendered cleanly.")
-                    all_pages_html += page_html
-                else:
+                if not is_ready:
                     print(f"[!] Page {page_number} failed to load state. Injecting watermark markup...")
                     soup_patch = BeautifulSoup(page_html, 'html.parser')
                     target_div = soup_patch.find(id=target_id)
@@ -97,97 +140,90 @@ async def scrape_all_pages_to_pdf(doc_id, output_filename):
                         watermark_div = soup_patch.new_tag("div", attrs={"class": "watermark-overlay"})
                         watermark_div.string = "FAILED TO EXTRACT"
                         target_div.insert(0, watermark_div)
-                        all_pages_html += str(soup_patch)
-                    else:
-                        all_pages_html += page_html
+                        page_html = str(soup_patch)
                 
+                extracted_html_pages.append((page_number, page_html))
                 page_number += 1
             else:
                 consecutive_missing += 1
                 if consecutive_missing >= 2:
-                    print(f"[*] Sequence broken. Final document count: {page_number - 1} pages.")
+                    print(f"[*] Parsing loop stopped. Total structural pages captured: {len(extracted_html_pages)}")
                     break
                 
                 await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                 await page.wait_for_timeout(1000)
 
-        if not all_pages_html:
-            print("[-] Error: No structural pages were scraped.", file=sys.stderr)
+        # --- PHASE 2: Build individual PDF pages isolated from each other ---
+        temp_pdfs = []
+        pdf_writer = PdfWriter()
+        
+        if not extracted_html_pages:
+            print("[-] Error: No pages were scraped from target structure.", file=sys.stderr)
             await browser.close()
             return
 
-        content = await page.content()
-        soup = BeautifulSoup(content, 'html.parser')
-        head_elements = soup.find_all(['style', 'link'])
-        
-        styles_html = ""
-        for elem in head_elements:
-            if elem.name == 'style':
-                styles_html += str(elem)
-            elif elem.name == 'link' and 'stylesheet' in elem.get('rel', []):
-                href = elem.get('href')
-                if href and not href.startswith(('http://', 'https://')):
-                    base_url = "/".join(url.split("/")[:3])
-                    href = f"{base_url}/{href.lstrip('/')}"
-                styles_html += f'<link rel="stylesheet" href="{href}">'
+        print("[*] Beginning high-fidelity isolated page render and extraction...")
+        for idx, (p_num, raw_html) in enumerate(extracted_html_pages, start=1):
+            single_page_html = f"""
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="utf-8">
+                <base href="{url}">
+                {styles_html}
+                {base_style}
+            </head>
+            <body>
+                {raw_html}
+            </body>
+            </html>
+            """
+            
+            # Reset page context with isolated HTML data
+            await page.set_content(single_page_html, wait_until="networkidle")
+            
+            # --- Added 0.2s explicit wait buffer to prevent premature compilation ---
+            await page.wait_for_timeout(10)
+            
+            temp_filename = f"temp_page_{p_num}.pdf"
+            await page.pdf(
+                path=temp_filename,
+                format="A4",
+                print_background=True,
+                margin={"top": "0px", "bottom": "0px", "left": "0px", "right": "0px"} 
+            )
+            
+            # Slice and capture only the first printed sheet frame
+            try:
+                reader = PdfReader(temp_filename)
+                if len(reader.pages) > 0:
+                    pdf_writer.add_page(reader.pages[0])
+                    print(f"[+] Page {p_num} successfully isolated.")
+                    temp_pdfs.append(temp_filename)
+                else:
+                    print(f"[-] Error: Rendered PDF slice {p_num} has no frames.")
+            except Exception as e:
+                print(f"[-] Error parsing PDF file structural slice for page {p_num}: {e}")
 
-        final_html = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="utf-8">
-            <base href="{url}">
-            {styles_html}
-            <style>
-                html, body {{ 
-                    margin: 0 !important; 
-                    padding: 0 !important; 
-                    background: #fff !important;
-                    -webkit-print-color-adjust: exact !important;
-                }}
-                .outer_page {{
-                    position: relative !important;
-                    margin: 0 auto !important;
-                }}
-                .watermark-overlay {{
-                    position: absolute !important;
-                    top: 0; left: 0; right: 0; bottom: 0;
-                    background: rgba(255, 0, 0, 0.12) !important;
-                    color: rgba(200, 0, 0, 0.6) !important;
-                    font-size: 52px !important;
-                    font-weight: bold !important;
-                    font-family: sans-serif !important;
-                    display: flex !important;
-                    align-items: center !important;
-                    justify-content: center !important;
-                    text-transform: uppercase !important;
-                    letter-spacing: 2px !important;
-                    z-index: 99999 !important;
-                    pointer-events: none !important;
-                    border: 5px dashed rgba(200, 0, 0, 0.4) !important;
-                    box-sizing: border-box !important;
-                }}
-            </style>
-        </head>
-        <body>
-            {all_pages_html}
-        </body>
-        </html>
-        """
-        
-        print("[*] Generating final print asset output layout...")
-        await page.set_content(final_html, wait_until="networkidle")
-        
-        print(f"[*] Compiling raw PDF: {output_filename}...")
-        await page.pdf(
-            path=output_filename,
-            format="A4",
-            print_background=True,
-            margin={"top": "0px", "bottom": "0px", "left": "0px", "right": "0px"} 
-        )
         await browser.close()
-        
-        print(f"[+] Process finished successfully! Output saved to: {output_filename}")
+
+        # --- PHASE 3: Merge frames together ---
+        if len(pdf_writer.pages) > 0:
+            print(f"[*] Stitching {len(pdf_writer.pages)} isolated views into final asset...")
+            with open(output_filename, "wb") as out_file:
+                pdf_writer.write(out_file)
+            print(f"[+] Process finished successfully! Output saved to: {output_filename}")
+        else:
+            print("[-] Error: Output compilation completely empty.", file=sys.stderr)
+
+        # File system cleaning
+        print("[*] Cleaning up intermediate slice assets...")
+        for temp_file in temp_pdfs:
+            if os.path.exists(temp_file):
+                try:
+                    os.remove(temp_file)
+                except Exception:
+                    pass
 
 def main():
     parser = argparse.ArgumentParser(
@@ -202,12 +238,10 @@ def main():
         print("[-] Error: Could not determine valid numerical identifier from input parameters.", file=sys.stderr)
         sys.exit(1)
 
-    # Resolve filename immediately if not explicitly provided via flags
     if args.output is None:
         resolved_filename = get_filename_from_redirect(doc_id)
         if resolved_filename:
             output_filename = sanitize_filename(resolved_filename)
-            # Ensure it ends with .pdf after sanitizing
             if not output_filename.lower().endswith(".pdf"):
                 output_filename += ".pdf"
         else:
